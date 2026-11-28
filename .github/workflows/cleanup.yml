@@ -1,0 +1,36 @@
+name: Remove old test builds
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cleanup
+  cancel-in-progress: false
+
+jobs:
+  remove:
+    name: Remove test builds older than 2 days
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          set -euo pipefail
+          limit=$(date -u -d '48 hours ago' +%s)
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,publishedAt,isDraft \
+            -q '.[] | select(.isDraft | not) | select(.tagName | test("^(RT|AT)[0-9]")) | "\(.tagName) \(.publishedAt)"' |
+          while read -r tag published; do
+            [ "$(date -u -d "$published" +%s)" -le "$limit" ] || continue
+            case "$tag" in RT*) product=reeve ;; *) product=app ;; esac
+            path="repos/$GITHUB_REPOSITORY/contents/current/$product.json"
+            if file=$(gh api "$path" 2>/dev/null) && [ "$(jq -r .content <<<"$file" | base64 -d | jq -r .tag)" = "$tag" ]; then
+              gh api -X DELETE "$path" -f message="$tag expired" -f sha="$(jq -r .sha <<<"$file")" >/dev/null
+            fi
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            echo "Removed $tag."
+          done
