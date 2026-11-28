@@ -1,0 +1,202 @@
+name: App test build
+
+run-name: App test build of ${{ inputs.source_ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Tag of the source repository to build.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-test
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: pozii/mineshire-private
+
+jobs:
+  version:
+    name: Number the test build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.number.outputs.version }}
+    steps:
+      - id: number
+        run: echo "version=0.${GITHUB_RUN_NUMBER}.$((GITHUB_RUN_ATTEMPT - 1))" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build for ${{ matrix.name }}
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            bundles: nsis
+          - name: macOS
+            os: macos-latest
+            bundles: app,dmg
+            target: --target universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: Linux
+            os: ubuntu-24.04
+            bundles: appimage
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+
+      - name: Linux system packages
+        if: matrix.name == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libssl-dev libasound2-dev squashfs-tools libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libgbm1 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libxext6 libx11-6 libdbus-1-3
+
+      - name: Write the version and the app's settings
+        env:
+          APP_ENVIRONMENTS: ${{ secrets.APP_ENVIRONMENTS }}
+        run: |
+          node scripts/test-build.mjs "$VERSION"
+          printf '%s\n' "$APP_ENVIRONMENTS" | tr -d '\r' > .env.production
+          for name in VITE_SUPABASE_URL VITE_SUPABASE_PUBLISHABLE_KEY; do
+            if ! grep -Eq "^${name}=.+" .env.production; then
+              echo "The secret APP_ENVIRONMENTS has no ${name} line."
+              exit 1
+            fi
+          done
+
+      - name: Build without printing anything about the source
+        env:
+          MINESHIRE_TEST_BUILD: '1'
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'SCRIPT'
+          set -euo pipefail
+          if [ "${{ matrix.name }}" = "Linux" ]; then
+            bash scripts/linux-build.sh
+          else
+            pnpm install --frozen-lockfile
+            pnpm tauri build --bundles ${{ matrix.bundles }} ${{ matrix.target }}
+          fi
+          SCRIPT
+          if ! bash "$RUNNER_TEMP/build.sh" >"$RUNNER_TEMP/build.log" 2>&1; then
+            echo "The build failed. Compiler output is kept off this public log: build the same tag on your own computer to see it."
+            exit 1
+          fi
+
+      - name: Collect the files
+        run: |
+          mkdir release
+          pick() {
+            found=$(ls $1 2>/dev/null | head -n 1 || true)
+            [ -n "$found" ] || { echo "A built file is missing for ${{ matrix.name }}." >&2; return 1; }
+            cp "$found" "release/$2"
+          }
+          case "${{ matrix.name }}" in
+            Windows)
+              pick "src-tauri/target/release/bundle/nsis/*-setup.exe" Mineshire-setup.exe
+              ;;
+            macOS)
+              pick "src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg" Mineshire-macos.dmg
+              ;;
+            Linux)
+              pick "src-tauri-cef/target/release/bundle/appimage/*.AppImage" Mineshire-linux.AppImage
+              pick "src-tauri-cef/target/release/bundle/deb/*.deb" Mineshire-linux.deb
+              pick "src-tauri-cef/target/release/bundle/rpm/*.rpm" Mineshire-linux.rpm
+              ;;
+          esac
+          ls -l release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.name }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish the test build
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: AT${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: release
+
+      - name: Publish it as the only Mineshire test
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
+            --title "Mineshire test $VERSION" \
+            --notes "A test build for Mineshire's admins, not a release. It is removed after 2 days, or as soon as a newer one is built."
+          path="repos/$GITHUB_REPOSITORY/contents/current/app.json"
+          if sha=$(gh api "$path" --jq .sha 2>/dev/null); then :; else sha=""; fi
+          state=$(jq -n --arg tag "$TAG" --arg version "$VERSION" --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{tag: $tag, version: $version, published: $published}')
+          gh api -X PUT "$path" -f message="Mineshire test $VERSION is current" -f content="$(printf '%s\n' "$state" | base64 -w0)" ${sha:+-f sha="$sha"} >/dev/null
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' | { grep -E '^AT[0-9]' || true; } | while read -r old; do
+            [ "$old" = "$TAG" ] || gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
+
+      - name: Keep the cleanup schedule switched on
+        continue-on-error: true
+        run: gh workflow enable cleanup.yml --repo "$GITHUB_REPOSITORY"
+
+      - name: Tell Slack about the test build
+        continue-on-error: true
+        env:
+          WEBHOOK: ${{ secrets.TEST_SLACK_WEBHOOK }}
+        run: |
+          [ -n "$WEBHOOK" ] || { echo "TEST_SLACK_WEBHOOK is not set: nothing posted to Slack."; exit 0; }
+          links='<https://cargo.tests.mineshire.com/windows|Windows> · <https://cargo.tests.mineshire.com/macos|macOS> · <https://cargo.tests.mineshire.com/linux|Linux>'
+          jq -n --arg title "Mineshire test $VERSION" --arg url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" --arg links "$(printf '%b' "$links")" \
+            '{text: "*<\($url)|\($title)>*\n\($links)\nRemoved after 2 days.", unfurl_links: false, unfurl_media: false}' \
+            | curl -sS --fail -H 'Content-Type: application/json' -d @- "$WEBHOOK"
+
+  failed:
+    name: Tell Slack that the test build failed
+    needs: [version, build, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - continue-on-error: true
+        env:
+          WEBHOOK: ${{ secrets.TEST_SLACK_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK" ] || exit 0
+          jq -n --arg url "$RUN_URL" \
+            '{text: ":red_circle: *<\($url)|Mineshire test build failed>*\nThe previous test, if any, is still there.", unfurl_links: false, unfurl_media: false}' \
+            | curl -sS --fail -H 'Content-Type: application/json' -d @- "$WEBHOOK"
