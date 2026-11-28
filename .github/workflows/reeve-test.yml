@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Tag of the source repository to build, for example test-reeve-26.1128.1.
+        description: Tag of the source repository to build.
         required: true
         type: string
 
@@ -21,8 +21,18 @@ env:
   SOURCE_REPO: pozii/mineshire-private
 
 jobs:
+  version:
+    name: Number the test build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.number.outputs.version }}
+    steps:
+      - id: number
+        run: echo "version=0.${GITHUB_RUN_NUMBER}.$((GITHUB_RUN_ATTEMPT - 1))" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build Reeve for ${{ matrix.arch }}
+    needs: version
     strategy:
       fail-fast: true
       matrix:
@@ -34,6 +44,8 @@ jobs:
             os: ubuntu-22.04-arm
             file: Mineshire-reeve-linux-arm64
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     defaults:
       run:
         shell: bash
@@ -50,29 +62,39 @@ jobs:
         run: |
           key=$(sed -n 's/^SUPABASE_KEY = "\(sb_publishable_[A-Za-z0-9_-]*\)".*/\1/p' reeve/relay/wrangler.toml)
           [ -n "$key" ] || { echo "The account service key was not found."; exit 1; }
-          if ! (cd reeve/daemon && REEVE_SUPABASE_KEY="$key" cargo build --release --locked --quiet >"$RUNNER_TEMP/build.log" 2>&1); then
+          if ! (cd reeve/daemon && REEVE_TEST_VERSION="$VERSION" REEVE_SUPABASE_KEY="$key" cargo build --release --locked --quiet >"$RUNNER_TEMP/build.log" 2>&1); then
             echo "The build failed. Compiler output is kept off this public log: build the same tag on your own computer to see it."
             exit 1
           fi
           mkdir release
           cp reeve/daemon/target/release/reeve "release/${{ matrix.file }}"
-          "release/${{ matrix.file }}" version
+          [ "$("release/${{ matrix.file }}" version)" = "reeve $VERSION" ] || { echo "The program does not report version $VERSION."; exit 1; }
           ls -l release
 
       - uses: actions/upload-artifact@v4
         with:
-          name: reeve-${{ matrix.arch }}
+          name: build-${{ matrix.arch }}
           path: release/${{ matrix.file }}
           if-no-files-found: error
           retention-days: 1
 
   publish:
     name: Publish the test build
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: RT${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: release
       - uses: actions/checkout@v7
         with:
           repository: ${{ env.SOURCE_REPO }}
@@ -81,34 +103,57 @@ jobs:
           persist-credentials: false
           path: source
           sparse-checkout: reeve/install
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: reeve-*
-          merge-multiple: true
-          path: release
 
-      - name: Point the install script at this repository
+      - name: Point the install script at the test downloads
         run: |
           from="https://github.com/pozii/mineshire-updates/releases/download/reeve-latest"
-          to="https://github.com/$GITHUB_REPOSITORY/releases/download/reeve-test"
+          to="https://cargo.tests.mineshire.com/reeve/linux"
           sed "s|$from|$to|" source/reeve/install/install.sh > release/install.sh
           grep -q "$to" release/install.sh || { echo "The install script was not changed."; exit 1; }
           ! grep -q "$from" release/install.sh || { echo "The install script still points at the public release."; exit 1; }
           sh -n release/install.sh
-          ls -l release
 
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_REF: ${{ inputs.source_ref }}
+      - name: Publish it as the only Reeve test
         run: |
-          gh release delete reeve-test --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
-          gh release create reeve-test release/* --repo "$GITHUB_REPOSITORY" --prerelease \
-            --title "Reeve test build" \
-            --notes "A test build of Reeve for Mineshire's admins ($SOURCE_REF). Not a release. Install or update: curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/reeve-test/install.sh | sudo sh"
-          for try in 1 2 3 4 5 6 7 8; do
-            code=$(curl -s -o /dev/null -w "%{http_code}" -L "https://github.com/$GITHUB_REPOSITORY/releases/download/reeve-test/install.sh")
-            [ "$code" = 200 ] && echo "The install script is reachable." && exit 0
-            sleep 10
+          set -euo pipefail
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
+            --title "Reeve test $VERSION" \
+            --notes "A test build for Mineshire's admins, not a release. It is removed after 2 days, or as soon as a newer one is built."
+          path="repos/$GITHUB_REPOSITORY/contents/current/reeve.json"
+          if sha=$(gh api "$path" --jq .sha 2>/dev/null); then :; else sha=""; fi
+          state=$(jq -n --arg tag "$TAG" --arg version "$VERSION" --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{tag: $tag, version: $version, published: $published}')
+          gh api -X PUT "$path" -f message="Reeve test $VERSION is current" -f content="$(printf '%s\n' "$state" | base64 -w0)" ${sha:+-f sha="$sha"} >/dev/null
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' | { grep -E '^RT[0-9]' || true; } | while read -r old; do
+            [ "$old" = "$TAG" ] || gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
           done
-          echo "::warning::The release was published but its download address does not answer yet."
+
+      - name: Keep the cleanup schedule switched on
+        continue-on-error: true
+        run: gh workflow enable cleanup.yml --repo "$GITHUB_REPOSITORY"
+
+      - name: Tell Slack about the test build
+        continue-on-error: true
+        env:
+          WEBHOOK: ${{ secrets.TEST_SLACK_WEBHOOK }}
+        run: |
+          [ -n "$WEBHOOK" ] || { echo "TEST_SLACK_WEBHOOK is not set: nothing posted to Slack."; exit 0; }
+          links='Install: `curl -fsSL https://cargo.tests.mineshire.com/reeve/install.sh | sudo sh`'
+          jq -n --arg title "Reeve test $VERSION" --arg url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" --arg links "$(printf '%b' "$links")" \
+            '{text: "*<\($url)|\($title)>*\n\($links)\nRemoved after 2 days.", unfurl_links: false, unfurl_media: false}' \
+            | curl -sS --fail -H 'Content-Type: application/json' -d @- "$WEBHOOK"
+
+  failed:
+    name: Tell Slack that the test build failed
+    needs: [version, build, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - continue-on-error: true
+        env:
+          WEBHOOK: ${{ secrets.TEST_SLACK_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK" ] || exit 0
+          jq -n --arg url "$RUN_URL" \
+            '{text: ":red_circle: *<\($url)|Reeve test build failed>*\nThe previous test, if any, is still there.", unfurl_links: false, unfurl_media: false}' \
+            | curl -sS --fail -H 'Content-Type: application/json' -d @- "$WEBHOOK"
