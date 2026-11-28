@@ -161,7 +161,7 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
             --title "Mineshire test $VERSION" \
-            --notes "A test build for Mineshire's admins, not a release. It is removed after 2 days, or as soon as a newer one is built."
+            --notes "A test build."
           path="repos/$GITHUB_REPOSITORY/contents/current/app.json"
           if sha=$(gh api "$path" --jq .sha 2>/dev/null); then :; else sha=""; fi
           state=$(jq -n --arg tag "$TAG" --arg version "$VERSION" --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{tag: $tag, version: $version, published: $published}')
