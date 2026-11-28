@@ -1,0 +1,114 @@
+name: Reeve test build
+
+run-name: Reeve test build of ${{ inputs.source_ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Tag of the source repository to build, for example test-reeve-26.1128.1.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reeve-test
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: pozii/mineshire-private
+
+jobs:
+  build:
+    name: Build Reeve for ${{ matrix.arch }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+            file: Mineshire-reeve-linux-x86_64
+          - arch: arm64
+            os: ubuntu-22.04-arm
+            file: Mineshire-reeve-linux-arm64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build without printing anything about the source
+        run: |
+          key=$(sed -n 's/^SUPABASE_KEY = "\(sb_publishable_[A-Za-z0-9_-]*\)".*/\1/p' reeve/relay/wrangler.toml)
+          [ -n "$key" ] || { echo "The account service key was not found."; exit 1; }
+          if ! (cd reeve/daemon && REEVE_SUPABASE_KEY="$key" cargo build --release --locked --quiet >"$RUNNER_TEMP/build.log" 2>&1); then
+            echo "The build failed. Compiler output is kept off this public log: build the same tag on your own computer to see it."
+            exit 1
+          fi
+          mkdir release
+          cp reeve/daemon/target/release/reeve "release/${{ matrix.file }}"
+          "release/${{ matrix.file }}" version
+          ls -l release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reeve-${{ matrix.arch }}
+          path: release/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish the test build
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          persist-credentials: false
+          path: source
+          sparse-checkout: reeve/install
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: reeve-*
+          merge-multiple: true
+          path: release
+
+      - name: Point the install script at this repository
+        run: |
+          from="https://github.com/pozii/mineshire-updates/releases/download/reeve-latest"
+          to="https://github.com/$GITHUB_REPOSITORY/releases/download/reeve-test"
+          sed "s|$from|$to|" source/reeve/install/install.sh > release/install.sh
+          grep -q "$to" release/install.sh || { echo "The install script was not changed."; exit 1; }
+          ! grep -q "$from" release/install.sh || { echo "The install script still points at the public release."; exit 1; }
+          sh -n release/install.sh
+          ls -l release
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          gh release delete reeve-test --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create reeve-test release/* --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "Reeve test build" \
+            --notes "A test build of Reeve for Mineshire's admins ($SOURCE_REF). Not a release. Install or update: curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/reeve-test/install.sh | sudo sh"
+          for try in 1 2 3 4 5 6 7 8; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -L "https://github.com/$GITHUB_REPOSITORY/releases/download/reeve-test/install.sh")
+            [ "$code" = 200 ] && echo "The install script is reachable." && exit 0
+            sleep 10
+          done
+          echo "::warning::The release was published but its download address does not answer yet."
