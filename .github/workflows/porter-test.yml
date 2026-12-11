@@ -1,0 +1,165 @@
+name: Porter test build
+
+run-name: Porter test build of ${{ inputs.source_ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Tag of the source repository to build.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: porter-test
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: pozii/mineshire-private
+
+jobs:
+  version:
+    name: Number the test build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.number.outputs.version }}
+    steps:
+      - id: number
+        run: echo "version=0.${GITHUB_RUN_NUMBER}.$((GITHUB_RUN_ATTEMPT - 1))" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Porter for ${{ matrix.arch }}
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      FILE: porter-linux-${{ matrix.arch }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: porter
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build without printing anything about the source
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          if ! (cd porter && PORTER_TEST_VERSION="$VERSION" cargo build --release --locked --quiet --target ${{ matrix.target }} >"$RUNNER_TEMP/build.log" 2>&1); then
+            echo "The build failed. Compiler output is kept off this public log: build the same tag on your own computer to see it."
+            exit 1
+          fi
+          mkdir release
+          cp "porter/target/${{ matrix.target }}/release/porter" "release/$FILE"
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            [ "$("release/$FILE" version)" = "porter PT$VERSION" ] || { echo "The program does not report version PT$VERSION."; exit 1; }
+          fi
+          (cd release && sha256sum "$FILE" > "$FILE.sha256")
+          ls -l release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.arch }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish the test build
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: PT${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: release
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          persist-credentials: false
+          path: source
+          sparse-checkout: porter/install.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Point the install script at the test downloads
+        run: |
+          from="https://cargo.mineshire.com/porter"
+          to="https://cargo.tests.mineshire.com/porter"
+          sed "s|$from|$to|g" source/porter/install.sh > release/install.sh
+          grep -q "$to" release/install.sh || { echo "The install script was not changed."; exit 1; }
+          ! grep -q "$from" release/install.sh || { echo "The install script still points at the public release."; exit 1; }
+          sh -n release/install.sh
+
+      - name: Publish it as the only Porter test
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
+            --title "Porter test $VERSION" \
+            --notes "A test build."
+          path="repos/$GITHUB_REPOSITORY/contents/current/porter.json"
+          if sha=$(gh api "$path" --jq .sha 2>/dev/null); then :; else sha=""; fi
+          state=$(jq -n --arg tag "$TAG" --arg version "$VERSION" --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{tag: $tag, version: $version, published: $published}')
+          gh api -X PUT "$path" -f message="Porter test $VERSION is current" -f content="$(printf '%s\n' "$state" | base64 -w0)" ${sha:+-f sha="$sha"} >/dev/null
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' | { grep -E '^PT[0-9]' || true; } | while read -r old; do
+            [ "$old" = "$TAG" ] || gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
+
+      - name: Keep the cleanup schedule switched on
+        continue-on-error: true
+        run: gh workflow enable cleanup.yml --repo "$GITHUB_REPOSITORY"
+
+      - name: Tell Slack about the test build
+        continue-on-error: true
+        env:
+          WEBHOOK: ${{ secrets.TEST_SLACK_WEBHOOK }}
+        run: |
+          [ -n "$WEBHOOK" ] || { echo "TEST_SLACK_WEBHOOK is not set: nothing posted to Slack."; exit 0; }
+          links='Install: `curl -fsSL https://cargo.tests.mineshire.com/porter/install.sh | sudo sh`'
+          jq -n --arg title "Porter test $VERSION" --arg url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" --arg links "$links" \
+            '{text: "*<\($url)|\($title)>*\n\($links)\nRemoved after 2 days.", unfurl_links: false, unfurl_media: false}' \
+            | curl -sS --fail -H 'Content-Type: application/json' -d @- "$WEBHOOK"
+
+  failed:
+    name: Tell Slack that the test build failed
+    needs: [version, build, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - continue-on-error: true
+        env:
+          WEBHOOK: ${{ secrets.TEST_SLACK_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK" ] || exit 0
+          jq -n --arg url "$RUN_URL" \
+            '{text: ":red_circle: *<\($url)|Porter test build failed>*\nThe previous test, if any, is still there.", unfurl_links: false, unfurl_media: false}' \
+            | curl -sS --fail -H 'Content-Type: application/json' -d @- "$WEBHOOK"
